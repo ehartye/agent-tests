@@ -112,14 +112,15 @@ The managed launcher also exports one browser-safe Playbot evidence module:
 
 The three-file pin contains the actual module, its TypeScript declaration, final digests, producer version and source fingerprint.
 Verification is read-only. It authenticates the three-file inventory and its declared payload digests, then compares
-both module and declaration bytes with the actual producer (normalizing CRLF). Matching payloads with different
-producer version or whole-runtime fingerprint return `valid:true`, `current:false` and explicit `drift` with
-`bytesIdentical:true`. This does not authenticate a historical producer or endorse metadata edits. Changed payloads,
-corrupt pins and malformed inventories fail. Strict release verification (`--verify --require-current`, or API
-`requireCurrent:true`) also rejects identity drift. Exact identity returns `current:true` without drift.
-API verification without a source returns `current:null`, proving pin integrity without producer equivalence;
-strict mode requires a source. Export explicitly refreshes the owned pin to the exact current producer and refuses
-foreign output files. Verification never refreshes or relabels a pin.
+both module and declaration bytes with the actual producer (normalizing CRLF). Matching contract and module bytes return
+`valid:true` and `current:true`; unrelated producer version or whole-runtime fingerprint updates add informational
+`drift` with `bytesIdentical:true` without failing verification. This does not authenticate a historical producer or
+endorse metadata edits. Changed payloads, corrupt pins and malformed inventories fail. `--verify --require-current`
+(or API `requireCurrent:true`) is retained to confirm producer-source contract verification (source-less API verification
+returns `current:null` and fails `requireCurrent:true`). Exact provenance returns `current:true` without `drift`.
+Export updates the owned pin only when contract bytes or inventory differ (returning `changed:false` without rewriting
+`PLAYBOT_VERSION.json` on unrelated plugin updates) and refuses foreign output files. Verification never refreshes or
+relabels a pin.
 Games import `playbot-contract.mjs` directly; no tool process runs per bot beat.
 
 `validateConfig` checks the common run envelope against declared adapter capabilities.
@@ -144,6 +145,8 @@ are sampled, but action/refusal/fallback counters are always collected; omitted 
 Exact serialized bot continuation is unsupported in contract version 1.
 
 ## Status
+
+Version 0.16.0 decouples Playbot pin verification and export from whole-plugin version and source-fingerprint churn. `playbot-export --verify` (including `--require-current`) evaluates contract and module bytes (`valid:true`, `current:true`) and reports unrelated plugin version or fingerprint changes as informational `drift` (`bytesIdentical:true`), while `playbot-export` returns `changed:false` without rewriting `PLAYBOT_VERSION.json` when contract bytes match. `references/node-profiling.md` also clarifies that `profile-setup.mjs` is a temporary diagnostic overlay and must not be committed.
 
 Version 0.15.0 imports Vitest and Jest suite timings and reports the longest file’s share of the matched window. Audits identify rejected `@subject` declarations, standalone browser drivers, and worktree hazards tied to resource operations. Native qualification now retains held Vitest publication incidents and rejected worker CPU profiles for investigation. See [saved audit artifacts](references/audit-output.md).
 

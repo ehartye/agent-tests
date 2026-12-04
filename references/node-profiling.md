@@ -65,7 +65,9 @@ $env:TEST_CPU_PROFILE_DIR = '<existing-physical-parent>/unique-owner-attempt'
 $env:TEST_CPU_PROFILE_OWNER = 'selected-owner'
 ```
 
-Record the actual project Vitest version and verify its public `beforeAll`/`afterAll` hooks. Put these two files beside
+Record the actual project Vitest version and verify its public `beforeAll`/`afterAll` hooks. Treat `profile-setup.mjs`
+and `profile.config.mjs` as a temporary diagnostic overlay: never commit `profile-setup.mjs` (or `profile.config.mjs`)
+to a target repository, and delete both files when the profiling session finishes. Put these two files beside
 the project's actual `vite.config.ts`; the executable recipe supports a synchronous exported object, including
 `defineConfig({...})`. Adapt the import filename to the real base config. Functions, promises, workspace configs and
 other executable/async shapes require project-owned composition; this overlay refuses unsupported shapes rather than
@@ -118,8 +120,9 @@ node node_modules/vitest/vitest.mjs run --config=profile.config.mjs tests/owner.
 ```
 
 The one-worker bound requires review against the project's real worker policy; preserve its pool/isolation and
-per-case limits. Keep the overlay out of normal edit/test commands. Without `TEST_CPU_PROFILE_DIR`, the setup registers
-no profiling hooks. Unset these diagnostic environment variables when finished. A hook failure remains a native runner
+per-case limits. Keep the overlay temporary and out of version control and normal edit/test commands; delete
+`profile-setup.mjs` and `profile.config.mjs` and unset these diagnostic environment variables when finished. Without
+`TEST_CPU_PROFILE_DIR`, the setup registers no profiling hooks. A hook failure remains a native runner
 error; do not catch it into success or replace the original assertion details. Assertion failures and profiler/cleanup
 failures must remain separately visible. `afterAll` is not guaranteed after a hard kill, `process.exit`, crash or blocked
 event loop. Hooks shared across files are not supported by one instance: select one owner scope per attempt.
@@ -141,8 +144,8 @@ missing raw file or hard-killed worker remains incomplete. Metadata is diagnosti
 
 Pair the raw hash with the exact argv, runtime/dependency identities, before/after source snapshot and native JSON.
 Record selected/passed/failed/filtered counts and cleanup separately. A completed profile does not certify correct
-counts, a green test, descendant drain or whole-project acceptance. Retain failed partial attempts. The historical
-private Fallow profile does not qualify this helper; current acceptance must run unchanged assertions/config/aliases/
+counts, a green test, descendant drain or whole-project acceptance. Retain failed partial attempts. A historical
+private project profile does not qualify this helper; current acceptance must run unchanged assertions/config/aliases/
 setups and the admitted seed/policy population. A selected owner with filtered cases is partial coverage.
 
 `summarizeCpuProfile(JSON.parse(raw))` validates a usable single-parent connected node graph, sample references,

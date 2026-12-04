@@ -11,6 +11,12 @@ const assert = (ok, message) => { if (!ok) throw Error(message); };
 const regular = path => { const stat = lstatSync(path); assert(stat.isFile() && !stat.isSymbolicLink(), 'Pin files must be physical regular files'); };
 const directory = path => { const stat = lstatSync(path); assert(stat.isDirectory() && !stat.isSymbolicLink(), 'Pin directory must be physical'); };
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+function contractPayloads(root) {
+  const moduleBytes = Buffer.from(readFileSync(join(root, 'scripts', MODULE), 'utf8').replaceAll('\r\n', '\n'));
+  const typesBytes = Buffer.from(readFileSync(join(root, 'scripts', TYPES), 'utf8').replaceAll('\r\n', '\n'));
+  return {moduleBytes, typesBytes, sha256: sha(moduleBytes), typesSha256: sha(typesBytes)};
+}
+const sameContract = (left, right) => left.sha256 === right.sha256 && left.typesSha256 === right.typesSha256;
 function inventory(path) {
   if (!existsSync(path)) return null;
   directory(path);
@@ -38,29 +44,34 @@ export function verifyPlaybotPin(output, {source, requireCurrent = false} = {}) 
   let current = null, drift;
   if (source !== undefined) {
     const producer = describeSource(source);
-    const actual = readFileSync(join(producer.source, 'scripts', MODULE), 'utf8').replaceAll('\r\n', '\n');
-    assert(sha(Buffer.from(actual)) === pin.sha256, 'Pin does not match the actual producer module digest');
-    const declarations = readFileSync(join(producer.source, 'scripts', TYPES), 'utf8').replaceAll('\r\n', '\n');
-    assert(sha(Buffer.from(declarations)) === pin.typesSha256, 'Pin does not match the actual producer declaration digest');
-    assert(describeSource(producer.source).fingerprint === producer.fingerprint, 'Producer source changed during pin verification');
-    current = pin.version === producer.version && pin.sourceFingerprint === producer.fingerprint;
-    assert(!requireCurrent || current, 'Playbot source identity mismatch');
-    if (!current) drift = {pinVersion: pin.version, producerVersion: producer.version, pinSourceFingerprint: pin.sourceFingerprint, producerSourceFingerprint: producer.fingerprint, bytesIdentical: true};
+    const contract = contractPayloads(producer.source);
+    assert(contract.sha256 === pin.sha256, 'Pin does not match the actual producer module digest');
+    assert(contract.typesSha256 === pin.typesSha256, 'Pin does not match the actual producer declaration digest');
+    assert(sameContract(contractPayloads(producer.source), contract), 'Producer contract changed during pin verification');
+    current = pin.contractVersion === 1 && contract.sha256 === pin.sha256 && contract.typesSha256 === pin.typesSha256;
+    assert(!requireCurrent || current, 'Playbot contract mismatch');
+    if (pin.version !== producer.version || pin.sourceFingerprint !== producer.fingerprint) {
+      drift = {pinVersion: pin.version, producerVersion: producer.version, pinSourceFingerprint: pin.sourceFingerprint, producerSourceFingerprint: producer.fingerprint, bytesIdentical: true};
+    }
   }
   return {valid: true, current, pin, ...(drift ? {drift} : {})};
 }
 
 /** Explicit export owns module, declarations and metadata. Read-only verification never repairs them. */
 export function exportPlaybot(source, output) {
-  const producer = describeSource(source), bytes = Buffer.from(readFileSync(join(producer.source, 'scripts', MODULE), 'utf8').replaceAll('\r\n', '\n'));
-  const typesBytes = Buffer.from(readFileSync(join(producer.source, 'scripts', TYPES), 'utf8').replaceAll('\r\n', '\n'));
-  const pin = {schema: SCHEMA, version: producer.version, contractVersion: 1, sourceFingerprint: producer.fingerprint, sha256: sha(bytes), file: MODULE, types: TYPES, typesSha256: sha(typesBytes)};
+  const producer = describeSource(source), contract = contractPayloads(producer.source);
+  const pin = {schema: SCHEMA, version: producer.version, contractVersion: 1, sourceFingerprint: producer.fingerprint, sha256: contract.sha256, file: MODULE, types: TYPES, typesSha256: contract.typesSha256};
   const pinBytes = Buffer.from(JSON.stringify(pin, null, 2) + '\n');
   output = resolve(output);
-  const before = inventory(output), expected = [{name: PIN, sha256: sha(pinBytes)}, {name: MODULE, sha256: sha(bytes)}, {name: TYPES, sha256: sha(typesBytes)}].sort((a, b) => a.name < b.name ? -1 : 1);
-  if (before?.length) metadata(output); // Refuse replacing an unrelated or unsupported pair.
-  if (same(before, expected)) {
-    assert(describeSource(producer.source).fingerprint === producer.fingerprint, 'Producer source changed during pin check');
+  const before = inventory(output), expected = [{name: PIN, sha256: sha(pinBytes)}, {name: MODULE, sha256: contract.sha256}, {name: TYPES, sha256: contract.typesSha256}].sort((a, b) => a.name < b.name ? -1 : 1);
+  const existing = before?.length ? metadata(output) : null; // Refuse replacing an unrelated or unsupported pair.
+  const digest = name => before?.find(row => row.name === name)?.sha256;
+  const contractCurrent = before !== null && same(before.map(row => row.name), NAMES)
+    && existing !== null && existing.contractVersion === 1
+    && existing.sha256 === contract.sha256 && existing.typesSha256 === contract.typesSha256
+    && digest(MODULE) === contract.sha256 && digest(TYPES) === contract.typesSha256;
+  if (contractCurrent) {
+    assert(sameContract(contractPayloads(producer.source), contract), 'Producer contract changed during pin check');
     return {changed: false, output, ...verifyPlaybotPin(output, {source: producer.source, requireCurrent: true})};
   }
   const parent = dirname(output); mkdirSync(parent, {recursive: true}); directory(parent);
@@ -73,9 +84,9 @@ export function exportPlaybot(source, output) {
   };
   let movedOld = false, published = false, result;
   try {
-    writeFileSync(join(stage, MODULE), bytes, {flag: 'wx'}); writeFileSync(join(stage, TYPES), typesBytes, {flag: 'wx'}); writeFileSync(join(stage, PIN), pinBytes, {flag: 'wx'});
+    writeFileSync(join(stage, MODULE), contract.moduleBytes, {flag: 'wx'}); writeFileSync(join(stage, TYPES), contract.typesBytes, {flag: 'wx'}); writeFileSync(join(stage, PIN), pinBytes, {flag: 'wx'});
     assert(same(inventory(stage), expected), 'Staged Playbot pin bytes changed');
-    assert(describeSource(producer.source).fingerprint === producer.fingerprint, 'Producer source changed during export');
+    assert(sameContract(contractPayloads(producer.source), contract), 'Producer contract changed during export');
     assert(same(inventory(output), before), 'Existing Playbot pin changed during export');
     if (before !== null) { renameSync(output, backup); movedOld = true; }
     renameSync(stage, output); published = true;

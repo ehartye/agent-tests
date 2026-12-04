@@ -133,7 +133,7 @@ For native/browser owners, also read `<plugin-root>/references/architecture-cost
 case contexts, effective startup/base/continuation/finalization budgets and retry admission at the real CLI. Apply craft's
 bounded evaluation and causal allocation/paint/continuous-scroll controls; use candidate-evidence's partial-attempt and
 mutation limits. For explicitly opted-in worker CPU diagnostics, read `<plugin-root>/references/node-profiling.md` for
-awaited Inspector hooks that append to the actual config/setup; a complete profile never makes a failed test green.
+temporary awaited Inspector overlay hooks (never commit `profile-setup.mjs`); a complete profile never makes a failed test green.
 These recipes remain advisory; tiny CPU-only tests need none. Before starting a browser server, read "Server readiness preflight" in `<plugin-root>/references/architecture-cost.md` and run `node "<plugin-root>/scripts/server-probe.mjs"` as it says.
 
 ### Portable Playbot evidence
@@ -144,10 +144,10 @@ For a browser/headless bot adapter, explicitly export the three-file pin (module
     node "<plugin-root>/scripts/run-managed.js" playbot-export --out "<game-vendor-directory>" --verify
     node "<plugin-root>/scripts/run-managed.js" playbot-export --out "<game-vendor-directory>" --verify --require-current
 
-Verification is read-only: both producer payloads must match. Identity-only drift is `valid:true,current:false` with
-`bytesIdentical:true`; this is not historical producer authentication. Strict release mode additionally requires the
-current producer version and fingerprint. Source-less API verification gives `current:null`, not equivalence.
-Only explicit export refreshes metadata. Games import the module directly; no tool runs per bot beat.
+Verification is read-only and checks contract/module bytes: both producer payloads must match (`current:true`).
+Unrelated plugin version or fingerprint updates keep `current:true` with informational `drift` (`bytesIdentical:true`);
+`--require-current` confirms producer-source contract verification (source-less API verification gives `current:null`).
+Re-export is a no-op when contract bytes match; games import the module directly, and no tool runs per bot beat.
 
 ## 7. Audit what exists
 
