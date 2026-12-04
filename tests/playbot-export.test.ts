@@ -8,14 +8,17 @@ import {makeTree} from './helpers/tree.ts';
 
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const cleanupFault = vi.hoisted(() => ({remaining: 0}));
-const publicationFault = vi.hoisted(() => ({source: '', output: ''}));
+const publicationFault = vi.hoisted(() => ({source: '', output: '', file: ''}));
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {...actual, renameSync: (from: import('node:fs').PathLike, to: import('node:fs').PathLike) => {
     actual.renameSync(from, to);
     if (publicationFault.source && String(to) === publicationFault.output && String(from).includes('.playbot-export-') && !String(from).endsWith('.previous')) {
-      const source = publicationFault.source; publicationFault.source = '';
-      actual.writeFileSync(join(source, 'scripts/unrelated.mjs'), '// producer changes after publication\n');
+      const source = publicationFault.source, file = publicationFault.file || 'scripts/playbot-contract.mjs';
+      publicationFault.source = ''; publicationFault.file = '';
+      const target = join(source, file);
+      const existing = actual.existsSync(target) ? actual.readFileSync(target, 'utf8') : '';
+      actual.writeFileSync(target, existing + '\n// producer changes after publication\n');
     }
   }, unlinkSync: (file: import('node:fs').PathLike) => {
     if (String(file).includes('.previous') && cleanupFault.remaining > 0 && --cleanupFault.remaining === 0) {
@@ -111,23 +114,45 @@ describe('one producer-owned browser/headless Playbot pin', () => {
     expect(verifyPlaybotPin(out, {source}).current).toBe(true);
   });
 
-  it.each(['version', 'fingerprint'])('reports byte-identical %s drift without changing pin bytes or mtimes', kind => {
+  it.each(['version', 'fingerprint'])('treats byte-identical %s changes as current with informational drift and no-op re-export', kind => {
     const source = producer(), out = makeTree({}); exportPlaybot(source, out);
     const original = verifyPlaybotPin(out, {source}), before = snapshot(out);
     if (kind === 'version') setVersion(source, '1.2.4');
     else writeFileSync(join(source, 'scripts/unrelated.mjs'), '// changes whole-runtime identity only\n');
     const result = verifyPlaybotPin(out, {source});
-    expect(result).toMatchObject({valid: true, current: false, drift: {
+    expect(result).toMatchObject({valid: true, current: true, drift: {
       pinVersion: '1.2.3', producerVersion: kind === 'version' ? '1.2.4' : '1.2.3', bytesIdentical: true,
       pinSourceFingerprint: original.pin.sourceFingerprint,
     }});
     expect(result.drift.producerSourceFingerprint).toMatch(/^[a-f0-9]{64}$/);
     expect(result.drift.producerSourceFingerprint).not.toBe(original.pin.sourceFingerprint);
-    expect(() => verifyPlaybotPin(out, {source, requireCurrent: true})).toThrow(/Playbot source identity mismatch/);
+    expect(verifyPlaybotPin(out, {source, requireCurrent: true})).toMatchObject({valid: true, current: true, drift: {bytesIdentical: true}});
     expect(snapshot(out)).toEqual(before);
-    expect(exportPlaybot(source, out)).toMatchObject({changed: true, current: true});
+    expect(exportPlaybot(source, out)).toMatchObject({changed: false, valid: true, current: true, drift: {bytesIdentical: true}});
+    expect(snapshot(out)).toEqual(before);
+    writeFileSync(join(source, 'scripts/playbot-contract.mjs'), moduleSource + '\n// changed contract after unrelated update\n');
+    expect(() => verifyPlaybotPin(out, {source, requireCurrent: true})).toThrow(/actual producer module digest/);
+    expect(exportPlaybot(source, out)).toMatchObject({changed: true, valid: true, current: true});
     expect(verifyPlaybotPin(out, {source, requireCurrent: true})).toMatchObject({valid: true, current: true});
     expect(verifyPlaybotPin(out, {source})).not.toHaveProperty('drift');
+  });
+
+  it('validates an existing older-version pin on disk as current when contract bytes match', () => {
+    const source = producer(), out = makeTree({});
+    setVersion(source, '0.4.0');
+    exportPlaybot(source, out);
+    const before = snapshot(out);
+    setVersion(source, '0.16.0');
+    expect(verifyPlaybotPin(out, {source, requireCurrent: true})).toMatchObject({
+      valid: true, current: true,
+      pin: {schema: 'agent-tests/playbot-pin@1', version: '0.4.0', contractVersion: 1},
+      drift: {pinVersion: '0.4.0', producerVersion: '0.16.0', bytesIdentical: true},
+    });
+    expect(exportPlaybot(source, out)).toMatchObject({
+      changed: false, valid: true, current: true,
+      drift: {pinVersion: '0.4.0', producerVersion: '0.16.0', bytesIdentical: true},
+    });
+    expect(snapshot(out)).toEqual(before);
   });
 
   it('distinguishes authenticated pin integrity from producer equivalence without a source', () => {
@@ -144,7 +169,10 @@ describe('one producer-owned browser/headless Playbot pin', () => {
     const before = snapshot(out);
     writeFileSync(join(source, 'scripts/playbot-contract.d.mts'), declarationSource + '\n// changed declaration\n');
     expect(() => verifyPlaybotPin(out, {source})).toThrow(/actual producer declaration digest/);
+    expect(() => verifyPlaybotPin(out, {source, requireCurrent: true})).toThrow(/actual producer declaration digest/);
     expect(snapshot(out)).toEqual(before);
+    expect(exportPlaybot(source, out)).toMatchObject({changed: true, valid: true, current: true});
+    expect(verifyPlaybotPin(out, {source, requireCurrent: true})).toMatchObject({valid: true, current: true});
   });
 
   it('compares both actual producer payloads with CRLF normalized without changing the pin', () => {
@@ -167,24 +195,30 @@ describe('one producer-owned browser/headless Playbot pin', () => {
     expect(readdirSync(out)).toEqual(before);
   });
 
-  it('CLI preserves drift as successful evidence, offers strict release verification and never mutates during verification', () => {
+  it('CLI treats provenance-only drift as current with informational drift, keeps --require-current green on matching contract bytes, and never mutates during verification', () => {
     const source = cliProducer(), out = makeTree({});
     expect(cli(source, '--out', out).status).toBe(0);
     const exact = cli(source, '--out', out, '--verify', '--require-current');
     expect(exact.status, exact.stderr).toBe(0);
     expect(JSON.parse(exact.stdout)).toMatchObject({valid: true, current: true});
+    expect(JSON.parse(exact.stdout)).not.toHaveProperty('drift');
     setVersion(source, '1.2.4'); // source remains an ES module through .mjs; managed-runtime.js needs package type.
     writeFileSync(join(source, 'package.json'), JSON.stringify({name: 'agent-tests', version: '1.2.4', type: 'module'}));
     const before = snapshot(out), compatible = cli(source, '--verify', '--out', out);
     expect(compatible.status, compatible.stderr).toBe(0);
-    expect(JSON.parse(compatible.stdout)).toMatchObject({valid: true, current: false, drift: {bytesIdentical: true}});
+    expect(JSON.parse(compatible.stdout)).toMatchObject({valid: true, current: true, drift: {bytesIdentical: true}});
     const strict = cli(source, '--out', out, '--verify', '--require-current');
-    expect(strict.status).toBe(1); expect(strict.stdout).toBe('');
-    expect(JSON.parse(strict.stderr)).toMatchObject({error: {code: 'E_PLAYBOT_PIN', message: 'Playbot source identity mismatch'}});
+    expect(strict.status, strict.stderr).toBe(0);
+    expect(JSON.parse(strict.stdout)).toMatchObject({valid: true, current: true, drift: {bytesIdentical: true}});
+    const noopExport = cli(source, '--out', out);
+    expect(noopExport.status, noopExport.stderr).toBe(0);
+    expect(JSON.parse(noopExport.stdout)).toMatchObject({changed: false, valid: true, current: true, drift: {bytesIdentical: true}});
     expect(snapshot(out)).toEqual(before);
     writeFileSync(join(source, 'scripts/playbot-contract.mjs'), moduleSource + '// changed\n');
     const changed = cli(source, '--out', out, '--verify');
     expect(changed.status).toBe(1); expect(JSON.parse(changed.stderr).error.message).toMatch(/actual producer module digest/);
+    const changedStrict = cli(source, '--out', out, '--verify', '--require-current');
+    expect(changedStrict.status).toBe(1); expect(JSON.parse(changedStrict.stderr).error.message).toMatch(/actual producer module digest/);
     expect(snapshot(out)).toEqual(before);
   });
 
@@ -266,14 +300,41 @@ describe('one producer-owned browser/headless Playbot pin', () => {
     expect(readFileSync(join(out, 'playbot-contract.mjs'), 'utf8')).toContain('new accepted producer');
   });
 
-  it('rolls back publication if producer identity drifts after the final pre-publication check', () => {
+  it.each([
+    ['playbot-contract.mjs', /actual producer module digest/],
+    ['playbot-contract.d.mts', /actual producer declaration digest/],
+  ] as const)('rolls back publication if producer %s changes after the final pre-publication check', (file, pattern) => {
     const source = producer(), out = makeTree({}); exportPlaybot(source, out);
     const before = snapshot(out);
-    setVersion(source, '1.2.4');
-    publicationFault.source = source; publicationFault.output = out;
-    try { expect(() => exportPlaybot(source, out)).toThrow(/Playbot source identity mismatch/); }
-    finally { publicationFault.source = ''; publicationFault.output = ''; }
+    const initial = file === 'playbot-contract.mjs' ? moduleSource : declarationSource;
+    writeFileSync(join(source, 'scripts', file), initial + '\n// staged producer contract update\n');
+    publicationFault.source = source; publicationFault.output = out; publicationFault.file = `scripts/${file}`;
+    try { expect(() => exportPlaybot(source, out)).toThrow(pattern); }
+    finally { publicationFault.source = ''; publicationFault.output = ''; publicationFault.file = ''; }
     expect(snapshot(out)).toEqual(before);
-    expect(verifyPlaybotPin(out, {source})).toMatchObject({valid: true, current: false, drift: {bytesIdentical: true}});
+    expect(() => verifyPlaybotPin(out, {source})).toThrow(pattern);
+  });
+
+  it('completes publication if an unrelated producer file changes after the final pre-publication check', () => {
+    const source = producer(), out = makeTree({}); exportPlaybot(source, out);
+    const updated = moduleSource + '\n// staged producer contract update\n';
+    writeFileSync(join(source, 'scripts/playbot-contract.mjs'), updated);
+    publicationFault.source = source; publicationFault.output = out; publicationFault.file = 'scripts/unrelated.mjs';
+    let receipt: any;
+    try { receipt = exportPlaybot(source, out); }
+    finally { publicationFault.source = ''; publicationFault.output = ''; publicationFault.file = ''; }
+    expect(receipt).toMatchObject({changed: true, valid: true, current: true, drift: {bytesIdentical: true}});
+    expect(readFileSync(join(out, 'playbot-contract.mjs'), 'utf8')).toBe(updated.replaceAll('\r\n', '\n'));
+    expect(verifyPlaybotPin(out, {source, requireCurrent: true})).toMatchObject({valid: true, current: true, drift: {bytesIdentical: true}});
+  });
+
+  it.each(['playbot-contract.mjs', 'playbot-contract.d.mts'] as const)('repairs corrupted on-disk %s via explicit export even when PLAYBOT_VERSION.json matches producer digests', file => {
+    const source = producer(), out = makeTree({}); exportPlaybot(source, out);
+    const expected = readFileSync(join(out, file));
+    writeFileSync(join(out, file), '// corrupted on-disk payload\n');
+    expect(() => verifyPlaybotPin(out, {source, requireCurrent: true})).toThrow(/digest/);
+    expect(exportPlaybot(source, out)).toMatchObject({changed: true, valid: true, current: true});
+    expect(readFileSync(join(out, file))).toEqual(expected);
+    expect(verifyPlaybotPin(out, {source, requireCurrent: true})).toMatchObject({valid: true, current: true});
   });
 });
